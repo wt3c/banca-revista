@@ -6,6 +6,7 @@ import hashlib
 import os
 import tempfile
 import zipfile
+import zlib
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -137,7 +138,7 @@ def _extract_member(
                 while chunk := stream.read(1024 * 1024):
                     output.write(chunk)
                     digest.update(chunk)
-        except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as error:
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as error:
             if isinstance(error, ConversionError):
                 raise
             raise ConversionError(f"falha ao extrair {member!r}: {error}") from error

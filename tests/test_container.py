@@ -180,6 +180,28 @@ def test_extract_zip_with_unsupported_compression_raises_conversion_error(tmp_pa
     assert sorted(path.name for path in tmp_path.iterdir()) == ["pack.zip"]
 
 
+def test_extract_zip_with_corrupted_deflate_data_raises_conversion_error(tmp_path: Path) -> None:
+    # Reproduz o ZIP real do Hulk: o zlib falha com "invalid stored block lengths" no meio da leitura.
+    source = tmp_path / "pack.zip"
+    with zipfile.ZipFile(source, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("issue.cbz", _cbz_bytes())
+    with zipfile.ZipFile(source) as archive:
+        info = archive.getinfo("issue.cbz")
+    data = bytearray(source.read_bytes())
+    name_length = int.from_bytes(data[info.header_offset + 26 : info.header_offset + 28], "little")
+    extra_length = int.from_bytes(data[info.header_offset + 28 : info.header_offset + 30], "little")
+    start = info.header_offset + 30 + name_length + extra_length
+    # Bloco "stored" com LEN e NLEN que não se complementam.
+    data[start : start + 5] = b"\x00\x00\x00\x00\x00"
+    source.write_bytes(bytes(data))
+    inspection = inspect_container(source)
+    assert inspection is not None
+
+    with pytest.raises(ConversionError, match=r"issue\.cbz"):
+        extract_container(inspection, tmp_path)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["pack.zip"]
+
+
 @requires_rar
 def test_extract_corrupted_rar_member_publishes_nothing(tmp_path: Path) -> None:
     staging = tmp_path / "staging"
