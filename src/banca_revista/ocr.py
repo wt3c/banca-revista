@@ -19,6 +19,10 @@ _ISBN_LABEL_PATTERN = re.compile(r"ISBN\s*([0-9Xx][0-9Xx\s-]{8,20})", re.IGNOREC
 _ISBN_13_PATTERN = re.compile(r"(?<!\d)(97[89](?:[\s-]*\d){10})(?!\d)")
 _PERSON_LINE_PATTERN = re.compile(r"^[^\W\d_]+(?:[ .'-]+[^\W\d_]+){1,3}$", re.UNICODE)
 _AUTHOR_EXCLUSIONS = frozenset({"isbn", "manga", "volume", "planet", "panini", "comics"})
+# Páginas duplas de ~4000 px fazem o Tesseract (--psm 11) passar de 5 min; com 2000 px leva ~1 s.
+OCR_MAX_SIDE = 2000
+# Rede de segurança: nenhuma ferramenta externa pode travar o lote indefinidamente.
+COMMAND_TIMEOUT_SECONDS = 180
 
 
 class OcrError(ConversionError):
@@ -82,8 +86,9 @@ def analyze_cbr(
     with tempfile.TemporaryDirectory(prefix="banca-revista-ocr-") as temporary_name:
         temporary = Path(temporary_name)
         for index, page in enumerate(selected_pages):
-            image = temporary / f"page-{index}{Path(page.output_name).suffix.lower()}"
-            image.write_bytes(_extract_member(inspection, page.source_name, unrar=unrar))
+            original = temporary / f"page-{index}{Path(page.output_name).suffix.lower()}"
+            original.write_bytes(_extract_member(inspection, page.source_name, unrar=unrar))
+            image = _downscale_for_ocr(original, temporary / f"ocr-{index}.png", magick=magick)
             full_text = _run_tesseract(image, tesseract=tesseract, page_segmentation=11)
             author_texts: tuple[str, ...] = ()
             identifier_texts: tuple[str, ...] = ()
@@ -194,6 +199,21 @@ def author_candidates(texts: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(candidates[:5])
 
 
+def _downscale_for_ocr(image: Path, destination: Path, *, magick: str) -> Path:
+    _run_command(
+        [
+            magick,
+            os.fspath(image),
+            "-auto-orient",
+            "-resize",
+            f"{OCR_MAX_SIDE}x{OCR_MAX_SIDE}>",
+            os.fspath(destination),
+        ],
+        tool="ImageMagick",
+    )
+    return destination
+
+
 def _read_author_regions(image: Path, temporary: Path, *, tesseract: str, magick: str) -> tuple[str, ...]:
     texts: list[str] = []
     for threshold in (60, 65, 70, 75):
@@ -274,11 +294,18 @@ def _run_tesseract(
     return result.stdout.decode("utf-8", errors="replace").strip()
 
 
-def _run_command(command: list[str], *, tool: str) -> subprocess.CompletedProcess[bytes]:
+def _run_command(
+    command: list[str],
+    *,
+    tool: str,
+    timeout: float = COMMAND_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[bytes]:
     try:
-        result = subprocess.run(command, check=False, capture_output=True)
+        result = subprocess.run(command, check=False, capture_output=True, timeout=timeout)
     except FileNotFoundError as error:
         raise OcrError(f"{tool} não foi encontrado") from error
+    except subprocess.TimeoutExpired as error:
+        raise OcrError(f"{tool} excedeu {timeout} s") from error
     if result.returncode != 0:
         detail = result.stderr.decode(errors="replace").strip() or f"código {result.returncode}"
         raise OcrError(f"falha ao executar {tool}: {detail}")
