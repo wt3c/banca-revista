@@ -1,4 +1,4 @@
-# Conversão de PDF e ZIP para CBR
+# Conversão de PDF, ZIP, EPUB e MOBI para CBR
 
 ## Objetivo
 
@@ -44,9 +44,43 @@ senha são rejeitados.
 A estrutura é detectada automaticamente:
 
 - ZIP de imagens: as imagens são ordenadas naturalmente e copiadas sem alteração;
-- ZIP ou RAR com `.cbr`, `.cbz` ou `.pdf`: é um contêiner de quadrinhos (ver abaixo); o `to-cbr` o recusa e indica
-  o comando `batch`;
+- um `.psd` ao lado de uma imagem com o mesmo nome (ex.: `004.psd` e `004.jpg`) é o arquivo de trabalho do
+  Photoshop daquela página: é ignorado. Um `.psd` sem imagem correspondente torna o ZIP ambíguo;
+- pacote HTML do Calibre (só `.html`/`.xhtml`, `.css` e imagens, sem `META-INF/container.xml`): as páginas HTML
+  seguem a ordem natural do nome e cada uma contribui as imagens que referencia (estratégia `html-images`). O
+  cabeçalho do template do Calibre é ignorado: `calibreMeta` (título e autor), `calibreEbNavTop`/`calibreEbNav`
+  (navegação) e `calibreToc`/`calibreTocIndex` (sumário). Uma única imagem não referenciada é a capa, que o Calibre
+  grava sem página, e entra como primeira página; texto visível acima de 80 caracteres, referência inexistente ou
+  insegura e mais de uma imagem não referenciada rejeitam o arquivo;
+- ZIP ou RAR com `.cbr`, `.cbz`, `.pdf`, `.epub`, `.mobi` ou outro pacote (`.zip`, `.rar`, `.7z`): é um contêiner
+  (ver abaixo); o `to-cbr` o recusa e indica o comando `batch`;
+- ZIP com duas ou mais pastas de topo com imagens, sem imagens na raiz e sem HTML: é um contêiner de edições, uma
+  por pasta (ver abaixo);
 - conteúdo misto ou desconhecido: a conversão é rejeitada como ambígua.
+
+## Estratégias para EPUB e MOBI
+
+Livros de mangá em EPUB ou MOBI viram CBR com as mesmas imagens, sem recompressão do lado desta ferramenta:
+
+- EPUB (ZIP cujo membro `mimetype` é `application/epub+zip`): a ordem vem do `spine` do OPF; cada documento
+  contribui as imagens referenciadas (`img`, `image` em SVG, `object`); documentos SVG e imagens soltas no `spine`
+  também valem, e qualquer outro tipo de item é recusado em vez de sumir em silêncio. A capa declarada em
+  `<meta name="cover">` entra primeiro quando não está no `spine`. Só a repetição imediata da mesma imagem é
+  descartada; uma imagem que volta mais adiante é página legítima e fica. Estratégia `epub-images`; as regras de
+  texto, referências e caminhos inseguros são as do pacote HTML;
+- MOBI (`BOOKMOBI` no deslocamento 60): o `ebook-convert` do Calibre gera um EPUB temporário, que segue o caminho
+  acima (estratégia `mobi-ebook-convert`, limite de 600 s). As imagens vêm do que o MOBI guarda; o `ebook-convert`
+  pode tê-las reprocessado, então os bytes não são garantidos iguais aos de uma edição em outro formato;
+- no MOBI, as páginas são só o fluxo de leitura. A capa EXTH, que o Calibre transforma em `titlepage.xhtml`
+  (`guide` do tipo `cover`), fica de fora: nos MOBIs do acervo ela é cópia recomprimida da página 1 (hash diferente,
+  RMSE ~0,001) e viraria página duplicada. O `ebook-convert` roda com `--no-default-epub-cover` para não fabricar
+  capa de texto. Se um MOBI tiver capa que não esteja no fluxo, ela não entra no CBR;
+- o `ebook-convert` roda num ambiente sem o venv ativo: o script usa `#!/usr/bin/env python3`, e o Python do venv
+  não carrega o Calibre;
+- a quantidade de páginas de um MOBI só é conhecida na conversão: uma saída já existente vinda de MOBI nunca é
+  validada, e o original fica na origem.
+
+O mesmo título em EPUB e em MOBI com nomes diferentes gera dois CBR; cabe ao usuário escolher um.
 
 ## Estratégia para 7-Zip (CB7)
 
@@ -68,11 +102,21 @@ bytes das imagens.
 ## Contêineres de quadrinhos
 
 Antes de converter um ZIP, RAR ou 7-Zip, o conteúdo é analisado. Se houver imagens, o arquivo é tratado como um
-quadrinho normal. Se houver `.cbr`, `.cbz` ou `.pdf`, ele é um contêiner: no lote, cada quadrinho é extraído para a
-mesma pasta do contêiner e depois convertido individualmente, gerando um `.cbr` por edição na biblioteca.
+quadrinho normal. Se houver `.cbr`, `.cbz`, `.pdf`, `.epub`, `.mobi`, `.zip`, `.rar` ou `.7z`, ele é um contêiner:
+no lote, cada arquivo é extraído para a mesma pasta do contêiner e depois convertido individualmente (ou, se for
+outro pacote, analisado de novo), gerando um `.cbr` por edição na biblioteca.
+
+Um ZIP com duas ou mais pastas de topo com imagens, sem imagens na raiz e sem HTML (ex.: um omnibus com uma pasta
+por edição) também é contêiner: cada pasta vira um `<pasta>.cbz` na mesma pasta do contêiner, com as entradas
+relativas à pasta, sem compressão e com data fixa (o mesmo ZIP gera sempre o mesmo `.cbz`, o que mantém a
+reexecução idempotente). Um quadrinho único com capítulos em pastas de topo também é dividido assim.
 
 Regras da extração:
 
+- o mesmo título (mesmo nome sem extensão) em formatos diferentes no contêiner é extraído uma vez só, pela ordem
+  `.cbr`/`.cbz` > `.pdf` > `.epub` > `.mobi`; a cópia descartada fica só no contêiner e aparece no relatório como
+  "duplicata ignorada". Empate (ex.: dois `.cbz` em pastas diferentes) ou pacote (`.zip`, `.rar`, `.7z`) com o
+  mesmo nome continua recusando o contêiner inteiro;
 - a simulação não extrai nada; apenas lista o que seria extraído na fase `extract`;
 - o contêiner original nunca é alterado; só sai da origem para a Lixeira (veja abaixo);
 - cada arquivo é gravado em temporário oculto (`.banca-*.tmp`), validado pelo cabeçalho e publicado sem sobrescrita;
@@ -102,7 +146,12 @@ uv run banca-revista batch-to-cbr
 ```
 
 Revise cuidadosamente o plano: a pasta atual também contém livros PDF que não são quadrinhos. Formatos não suportados
-ficam registrados como `unsupported`, sem serem alterados. Para executar:
+ficam registrados como `unsupported`, sem serem alterados. Arquivos que nunca são quadrinhos são ignorados pela
+extensão, sem abrir o conteúdo, com o detalhe `ignorado pela extensão .<ext>` (lista em `IGNORED_EXTENSIONS`, em
+`batch.py`): Office (`.xlsx`, `.xls`, `.docx`, `.doc`, `.pptx`, `.ppt`, `.odt`, `.ods`, `.odp`, `.csv`), edição de
+imagem (`.psd`, `.ai`, `.xcf`), texto e atalhos (`.txt`, `.nfo`, `.md`, `.url`, `.html`, `.htm`) e executáveis
+(`.exe`, `.msi`, `.apk`, `.deb`, `.appimage`, `.sh`). A lista é necessária porque `.xlsx` e `.docx` são ZIP e, pelo
+conteúdo, virariam uma conversão que falha a cada lote. Para executar:
 
 ```bash
 uv run banca-revista batch-to-cbr --execute

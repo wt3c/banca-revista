@@ -76,6 +76,24 @@ def test_batch_detects_supported_inputs_by_content(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["lista.xlsx", "Planilha.XLS", "carta.docx", "capa.psd", "leia.nfo", "pagina.html", "setup.exe", "app.AppImage"],
+)
+def test_batch_ignores_listed_extensions_without_reading_content(tmp_path: Path, name: str) -> None:
+    # O .xlsx é um ZIP válido: só a extensão impede que vire uma conversão que falha a cada lote.
+    with zipfile.ZipFile(tmp_path / name, "w") as archive:
+        archive.writestr("xl/workbook.xml", "<workbook/>")
+    (tmp_path / "comic.cbz").write_bytes((tmp_path / name).read_bytes())
+
+    items = plan_batch(tmp_path, tmp_path / "output")
+
+    ignored = next(item for item in items if item.source.name == name)
+    assert (ignored.phase, ignored.status) == ("unsupported", "unsupported")
+    assert ignored.detail == f"ignorado pela extensão {Path(name).suffix.casefold()}"
+    assert next(item for item in items if item.source.name == "comic.cbz").phase == "convert"
+
+
 def test_save_report_does_not_overwrite(tmp_path: Path) -> None:
     report = run_batch(tmp_path, tmp_path / "output")
     destination = tmp_path / "report.json"
@@ -209,6 +227,26 @@ def test_batch_extracts_container_then_converts_each_comic(tmp_path: Path) -> No
 
     assert [item.status for item in again.items] == ["skipped", "skipped", "extracted"]
     assert "2 já existiam" in (again.items[2].detail or "")
+
+
+@pytest.mark.skipif(
+    not all(shutil.which(tool) for tool in ("rar", "unrar", "tesseract", "magick")),
+    reason="ferramentas externas não instaladas",
+)
+def test_batch_reports_ebook_ignored_in_favor_of_same_named_cbz(tmp_path: Path) -> None:
+    base = tmp_path / "source"
+    base.mkdir()
+    _write_comic_container(base / "Nix.zip", ["Nix 03"])
+    with zipfile.ZipFile(base / "Nix.zip", "a") as archive:
+        archive.writestr("serie/Nix 03.epub", b"nunca extraido")
+
+    report = run_batch(base, tmp_path / "output", dry_run=False, lookup_isbn=False, workers=1)
+
+    by_name = {item.source.name: item for item in report.items}
+    assert by_name["Nix 03.cbz"].status == "processed"
+    assert by_name["Nix.zip"].status == "extracted"
+    assert "duplicata ignorada: Nix 03.epub" in (by_name["Nix.zip"].detail or "")
+    assert not (base / "Nix 03.epub").exists()
 
 
 def test_batch_fails_only_container_whose_comic_collides_with_existing_output(tmp_path: Path) -> None:

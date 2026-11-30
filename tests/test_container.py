@@ -160,9 +160,27 @@ def test_inspect_and_extract_rar_container(tmp_path: Path) -> None:
     assert (source_dir / "issue 2.cbz").read_bytes() == (staging / "issue 2.cbz").read_bytes()
 
 
-def test_find_comic_entries_rejects_members_that_share_output_name() -> None:
+def test_find_comic_entries_rejects_same_format_members_that_share_output_name() -> None:
     with pytest.raises(ConversionError, match="mesma saída"):
-        find_comic_entries(["edicao.pdf", "Edicao.cbz"])
+        find_comic_entries(["a/edicao.cbz", "b/Edicao.CBZ"])
+
+
+def test_find_comic_entries_prefers_comic_format_over_ebook_with_same_name() -> None:
+    names = ["Nix/Nix Vol. 03.epub", "Nix/Nix Vol. 03.cbz", "Nix/Nix Vol. 01.epub", "x.pdf", "X.mobi"]
+
+    assert find_comic_entries(names) == ("Nix/Nix Vol. 01.epub", "Nix/Nix Vol. 03.cbz", "x.pdf")
+
+
+def test_inspect_container_reports_ignored_duplicates(tmp_path: Path) -> None:
+    source = _write_zip(
+        tmp_path / "Nix.7z.zip", {"Nix/Nix Vol. 03.cbz": _cbz_bytes(), "Nix/Nix Vol. 03.epub": b"PK epub"}
+    )
+
+    inspection = inspect_container(source)
+
+    assert inspection is not None
+    assert inspection.members == ("Nix/Nix Vol. 03.cbz",)
+    assert inspection.ignored == ("Nix/Nix Vol. 03.epub",)
 
 
 def test_extract_zip_with_unsupported_compression_raises_conversion_error(tmp_path: Path) -> None:
@@ -236,3 +254,83 @@ def test_convert_rar_with_images_and_extra_pdf_keeps_previous_behavior(tmp_path:
     result = convert_to_cbr(source, tmp_path / "out" / "comic.cbr")
 
     assert result.page_count == 1
+
+
+@pytest.mark.parametrize(
+    "member", ["pack/livro.epub", "pack/livro.mobi", "pack/vol.7z", "pack/vol.zip", "pack/vol.rar"]
+)
+def test_find_comic_entries_accepts_ebooks_and_nested_archives(member: str) -> None:
+    assert find_comic_entries([member, "pack/"]) == (member,)
+
+
+def test_extract_container_accepts_mobi_by_signature(tmp_path: Path) -> None:
+    mobi = b"\0" * 60 + b"BOOKMOBI" + b"\0" * 32
+    source = _write_zip(tmp_path / "kamui.zip", {"Kamui 01.mobi": mobi})
+    container = inspect_container(source)
+    assert container is not None
+
+    extracted = extract_container(container, tmp_path)
+
+    assert [comic.path.read_bytes() for comic in extracted] == [mobi]
+
+
+def test_extract_container_rejects_mobi_without_signature(tmp_path: Path) -> None:
+    source = _write_zip(tmp_path / "kamui.zip", {"Kamui 01.mobi": b"not a mobi"})
+    container = inspect_container(source)
+    assert container is not None
+
+    with pytest.raises(ConversionError, match="não é"):
+        extract_container(container, tmp_path)
+    assert not (tmp_path / "Kamui 01.mobi").exists()
+
+
+def test_inspect_container_treats_zip_with_issue_folders_as_container(tmp_path: Path) -> None:
+    source = _write_zip(
+        tmp_path / "omnibus.cbr",
+        {
+            "1.Issue #1 (2018)/001.jpg": b"\xff\xd8\xffa",
+            "1.Issue #1 (2018)/sub/002.jpg": b"\xff\xd8\xffb",
+            "2.Issue #2 (2018)/001.jpg": b"\xff\xd8\xffc",
+            "2.Issue #2 (2018)/scan.nfo": b"info",
+        },
+    )
+
+    container = inspect_container(source)
+
+    assert container is not None
+    assert container.members == ("1.Issue #1 (2018).cbz", "2.Issue #2 (2018).cbz")
+    assert not any(path.suffix == ".cbz" for path in tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        {"001.jpg": b"x", "cap 1/002.jpg": b"y", "cap 2/003.jpg": b"z"},
+        {"cap 1/001.jpg": b"x", "cap 1/002.jpg": b"y"},
+    ],
+)
+def test_inspect_container_keeps_single_comic_zips(tmp_path: Path, members: dict[str, bytes]) -> None:
+    assert inspect_container(_write_zip(tmp_path / "comic.cbz", members)) is None
+
+
+def test_extract_issue_folders_writes_one_cbz_per_folder_idempotently(tmp_path: Path) -> None:
+    source = _write_zip(
+        tmp_path / "omnibus.cbr",
+        {
+            "1.Issue #1/001.jpg": b"\xff\xd8\xffa",
+            "1.Issue #1/sub/002.jpg": b"\xff\xd8\xffb",
+            "2.Issue #2/001.jpg": b"\xff\xd8\xffc",
+        },
+    )
+    container = inspect_container(source)
+    assert container is not None
+
+    first = extract_container(container, tmp_path)
+    second = extract_container(container, tmp_path)
+
+    assert [comic.path.name for comic in first] == ["1.Issue #1.cbz", "2.Issue #2.cbz"]
+    assert [comic.reused for comic in first] == [False, False]
+    assert [comic.reused for comic in second] == [True, True]
+    with zipfile.ZipFile(tmp_path / "1.Issue #1.cbz") as archive:
+        assert archive.namelist() == ["001.jpg", "sub/002.jpg"]
+        assert archive.read("sub/002.jpg") == b"\xff\xd8\xffb"

@@ -90,6 +90,21 @@ class ProgressQueue(Protocol):
 _WORKER_PROGRESS_QUEUE: ProgressQueue | None = None
 
 
+# Arquivos que nunca são quadrinhos: ignorados sem abrir (um .xlsx/.docx é ZIP e viraria uma falha a cada lote).
+IGNORED_EXTENSIONS = frozenset(
+    {
+        # Office
+        ".xlsx", ".xls", ".docx", ".doc", ".pptx", ".ppt", ".odt", ".ods", ".odp", ".csv",
+        # Arquivos de edição de imagem
+        ".psd", ".ai", ".xcf",
+        # Texto e atalhos
+        ".txt", ".nfo", ".md", ".url", ".html", ".htm",
+        # Executáveis e instaladores
+        ".exe", ".msi", ".apk", ".deb", ".appimage", ".sh",
+    }
+)  # fmt: skip
+
+
 def plan_batch(base: Path, output_dir: Path) -> tuple[BatchItem, ...]:
     """Planeja arquivos suportados pelo conteúdo, sem confiar na extensão."""
     source_dir = base.resolve(strict=True)
@@ -102,6 +117,9 @@ def plan_batch(base: Path, output_dir: Path) -> tuple[BatchItem, ...]:
     items: list[BatchItem] = []
     for source in sorted(files, key=_path_key):
         output = destination_dir / f"{source.stem}.cbr"
+        if (suffix := source.suffix.casefold()) in IGNORED_EXTENSIONS:
+            items.append(BatchItem(source, output, "unsupported", "unsupported", f"ignorado pela extensão {suffix}"))
+            continue
         try:
             input_format = detect_cbr_source(source)
         except (ConversionError, OSError) as error:
@@ -293,6 +311,8 @@ def _extract_item(item: BatchItem, claimed: dict[str, Path]) -> BatchItem:
     detail = f"{len(extracted)} quadrinhos extraídos para {item.output}"
     if reused:
         detail = f"{detail} ({reused} já existiam com o mesmo conteúdo)"
+    for duplicate in container.ignored:
+        detail = f"{detail}; duplicata ignorada: {PurePosixPath(duplicate.replace('\\', '/')).name}"
     return BatchItem(
         item.source, item.output, item.phase, "extracted", detail, extracted=tuple(comic.path for comic in extracted)
     )
